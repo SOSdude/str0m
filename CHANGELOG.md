@@ -2,6 +2,7 @@
 
   * Set CSRCs on frame-mode writes with `Writer::csrc`
   * Probe on a frame-mode media SSRC once it has sent media, instead of SSRC 0
+  * Make no frame of a padding-only packet in frame mode
 
 # 0.26.0
 
