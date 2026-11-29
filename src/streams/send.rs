@@ -180,6 +180,18 @@ pub struct StreamTx {
 
     /// MTU warn threshold; used to cap spurious-padding RTX cache lookups.
     mtu_warn: usize,
+
+    /// Whether str0m hands out this stream's sequence numbers (frame mode), so
+    /// padding may take the next one on the media SSRC.
+    owns_seq_no: bool,
+
+    /// The RTP time and (primary) PT of the last media packet sent, used for
+    /// padding on the media SSRC as libwebrtc's `PacketSequencer` does.
+    media_padding: Option<(u32, Pt)>,
+
+    /// Set while a probe cluster pads on this stream's media SSRC: it has no RTX
+    /// and no other stream has RTX padding.
+    probe_on_media: bool,
 }
 
 /// RTP packet data to enqueue on a direct RTP send stream.
@@ -388,6 +400,9 @@ impl StreamTx {
             stats: StreamTxStats::new(enable_stats),
             rtx_ratio: (0.0, already_happened()),
             pt_for_padding: None,
+            owns_seq_no: false,
+            media_padding: None,
+            probe_on_media: false,
             remote_acked_ssrc: false,
             remote_acked_rtx_ssrc: false,
             mtu_warn,
@@ -558,6 +573,30 @@ impl StreamTx {
 
     fn padding_enabled(&self) -> bool {
         (self.ssrc.is_probe() || self.rtx.is_some()) && self.pt_for_padding.is_some()
+            || self.probe_on_media && self.media_padding_pt().is_some()
+    }
+
+    /// Whether padding goes on the media SSRC: no RTX and not the SSRC 0 source.
+    fn pads_on_media(&self) -> bool {
+        !self.ssrc.is_probe() && self.rtx.is_none()
+    }
+
+    /// The PT padding on the media SSRC would use, if this stream can pad there:
+    /// no RTX, str0m's own sequence numbers, and media sent.
+    pub(crate) fn media_padding_pt(&self) -> Option<Pt> {
+        if !self.pads_on_media() || !self.owns_seq_no {
+            return None;
+        }
+        self.media_padding.map(|(_, pt)| pt)
+    }
+
+    /// The PT of RTX padding, if this stream has it.
+    pub(crate) fn rtx_padding_pt(&self) -> Option<Pt> {
+        self.rtx.and(self.pt_for_padding)
+    }
+
+    pub(crate) fn set_probe_on_media(&mut self, on: bool) {
+        self.probe_on_media = on;
     }
 
     pub(crate) fn poll_packet(
@@ -574,6 +613,9 @@ impl StreamTx {
         if is_probe && twcc.is_none() {
             return None;
         }
+        let on_media = self.pads_on_media();
+        let media_padding = self.media_padding;
+        let ssrc = self.ssrc;
         let ssrc_rtx = self.rtx;
         let remote_acked_ssrc = self.remote_acked_ssrc;
         let remote_acked_rtx_ssrc = self.remote_acked_rtx_ssrc;
@@ -629,6 +671,7 @@ impl StreamTx {
 
         let mut set_pt_for_padding = None;
         let mut set_cr = None;
+        let mut set_media_padding = None;
 
         let mut header = match next.kind {
             NextPacketKind::Regular => {
@@ -656,6 +699,7 @@ impl StreamTx {
 
                 let clock_rate = param.spec().rtp_clock_rate();
                 set_cr = Some(clock_rate);
+                set_media_padding = Some((header_ref.timestamp, param.pt()));
 
                 // Modify the cached packet time. This is so write_rtp can use u32 media time without
                 // worrying about lengthening or the clock rate.
@@ -673,6 +717,19 @@ impl StreamTx {
                 let mut header = header_ref.clone();
                 header.has_padding = true;
                 header.ssrc = 0.into();
+                header.sequence_number = *next.seq_no as u16;
+                header
+            }
+            NextPacketKind::Blank(_) if on_media => {
+                // Padding on the media SSRC, as libwebrtc's PacketSequencer: the
+                // media's next sequence number, the last media packet's time and PT.
+                let (time, pt) = media_padding.expect("media padding after media");
+                let mut header = header_ref.clone();
+                header.has_padding = true;
+                header.marker = false;
+                header.ssrc = ssrc;
+                header.payload_type = pt;
+                header.timestamp = time;
                 header.sequence_number = *next.seq_no as u16;
                 header
             }
@@ -800,6 +857,10 @@ impl StreamTx {
         // This is set here due to borrow checker.
         if set_pt_for_padding.is_some() && self.pt_for_padding != set_pt_for_padding {
             self.pt_for_padding = set_pt_for_padding;
+        }
+
+        if set_media_padding.is_some() {
+            self.media_padding = set_media_padding;
         }
 
         if set_cr.is_some() && self.clock_rate != set_cr {
@@ -943,9 +1004,16 @@ impl StreamTx {
             return None;
         }
 
+        let on_media = self.pads_on_media();
+        let pt = if on_media {
+            self.media_padding_pt()
+        } else {
+            self.pt_for_padding
+        };
+
         #[allow(clippy::unnecessary_operation)]
         'outer: {
-            if !self.ssrc.is_probe() && self.padding > MIN_SPURIOUS_PADDING_SIZE {
+            if !self.ssrc.is_probe() && !on_media && self.padding > MIN_SPURIOUS_PADDING_SIZE {
                 // Find a historic packet that is smaller than this max size. The max size
                 // is a headroom since we can accept slightly larger padding than asked for.
                 let max_size = (self.padding * 2).min(self.mtu_warn - MAX_RTP_OVERHEAD);
@@ -968,7 +1036,7 @@ impl StreamTx {
             }
         };
 
-        let seq_no = if self.ssrc.is_probe() {
+        let seq_no = if self.ssrc.is_probe() || on_media {
             self.seq_no.inc()
         } else {
             self.seq_no_rtx.inc()
@@ -977,14 +1045,14 @@ impl StreamTx {
         let pkt = &mut self.blank_packet;
         pkt.seq_no = seq_no;
         // Unwrap here is correct because self.padding_enabled() above checks the we got the PT set.
-        pkt.header.payload_type = self.pt_for_padding.unwrap();
+        pkt.header.payload_type = pt.unwrap();
 
         let len = self
             .padding
             .clamp(SRTP_BLOCK_SIZE, MAX_BLANK_PADDING_PAYLOAD_SIZE);
         assert!(len <= 255); // should fit in a byte
 
-        let charged_len = if self.ssrc.is_probe() {
+        let charged_len = if self.ssrc.is_probe() || on_media {
             len.div_ceil(SRTP_BLOCK_SIZE) * SRTP_BLOCK_SIZE
         } else {
             len
@@ -1171,6 +1239,7 @@ impl StreamTx {
     }
 
     pub(crate) fn next_seq_no(&mut self) -> SeqNo {
+        self.owns_seq_no = true;
         self.seq_no.inc()
     }
 
@@ -1277,7 +1346,13 @@ impl StreamTx {
     }
 
     pub(crate) fn padding_pt(&self) -> Option<Pt> {
-        self.pt_for_padding
+        if self.pads_on_media() {
+            self.probe_on_media
+                .then(|| self.media_padding_pt())
+                .flatten()
+        } else {
+            self.pt_for_padding
+        }
     }
 
     pub(crate) fn generate_padding(&mut self, padding: usize) {
@@ -1360,6 +1435,8 @@ impl StreamTx {
 
         // Reset blank packet's SSRC
         self.blank_packet.header.ssrc = new_ssrc;
+        self.media_padding = None;
+        self.probe_on_media = false;
 
         // Clear any pending requests
         self.pending_request_keyframe = None;
