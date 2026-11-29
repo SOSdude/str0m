@@ -639,8 +639,17 @@ impl Streams {
         now: Instant,
         mut can_probe: impl FnMut(Mid, Pt) -> bool,
     ) -> impl Iterator<Item = QueueState> {
-        // Snapshot each stream once, preferring media/RTX padding over the
-        // fallback. No extra stream or retransmission-queue scan is needed.
+        // Snapshot each stream once, preferring RTX padding, then padding on a
+        // media SSRC that has sent media (as libwebrtc), then the SSRC 0 fallback.
+        // Firefox binds an SSRC 0 packet carrying a MID to that m-line and remakes
+        // its receive stream, so SSRC 0 is left for when no stream has sent media.
+        let probing = self.probe_media.is_some();
+        let rtx_padding = probing
+            && self.streams_tx.values().any(|stream| {
+                stream
+                    .rtx_padding_pt()
+                    .is_some_and(|pt| can_probe(stream.mid(), pt))
+            });
         let mut media_padding = false;
         let mut probe_queue = self.probe_media.map(|_| {
             let mut queue = self.probe_tx.queue_state(now);
@@ -650,6 +659,12 @@ impl Streams {
         let mut streams = self.streams_tx.values_mut();
         std::iter::from_fn(move || {
             if let Some(stream) = streams.next() {
+                let on_media = probing
+                    && !rtx_padding
+                    && stream
+                        .media_padding_pt()
+                        .is_some_and(|pt| can_probe(stream.mid(), pt));
+                stream.set_probe_on_media(on_media);
                 let mut queue = stream.queue_state(now);
                 if probe_queue.is_some() && queue.use_for_padding {
                     // Only negotiated feedback sources can provide probe padding.
