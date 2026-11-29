@@ -9,8 +9,9 @@ use str0m::{Event, Rtc, RtcError};
 mod common;
 use common::{TestRtc, connect_l_r_with_rtc, init_crypto_default, init_log, progress};
 
-/// L sends audio only, in frame mode, with BWE on; R gives TWCC feedback.
-fn audio_peers() -> (TestRtc, TestRtc, Ssrc) {
+/// L sends audio only, in frame mode, with BWE on; R gives TWCC feedback, in RTP mode
+/// when `rtp_mode`.
+fn audio_peers(rtp_mode: bool) -> (TestRtc, TestRtc, Ssrc) {
     init_log();
     init_crypto_default();
 
@@ -20,7 +21,7 @@ fn audio_peers() -> (TestRtc, TestRtc, Ssrc) {
         .enable_bwe(Some(Bitrate::kbps(300)))
         .build(now);
     let rtc_r = Rtc::builder()
-        .set_rtp_mode(true)
+        .set_rtp_mode(rtp_mode)
         .enable_raw_packets(true)
         .build(now);
     let (mut l, mut r) = connect_l_r_with_rtc(rtc_l, rtc_r);
@@ -88,7 +89,7 @@ fn sent(l: &TestRtc) -> Vec<RtpHeader> {
 /// stream.
 #[test]
 fn probes_pad_on_the_audio_ssrc_once_audio_was_sent() -> Result<(), RtcError> {
-    let (mut l, mut r, ssrc) = audio_peers();
+    let (mut l, mut r, ssrc) = audio_peers(true);
     let written = send_audio(&mut l, &mut r, Duration::from_secs(12))?;
 
     let sent = sent(&l);
@@ -151,7 +152,7 @@ fn probes_pad_on_the_audio_ssrc_once_audio_was_sent() -> Result<(), RtcError> {
 /// Audio is padded only while a probe cluster runs, not to fill the desired bitrate.
 #[test]
 fn audio_is_padded_only_in_probe_clusters() -> Result<(), RtcError> {
-    let (mut l, mut r, ssrc) = audio_peers();
+    let (mut l, mut r, ssrc) = audio_peers(true);
     send_audio(&mut l, &mut r, Duration::from_secs(12))?;
     let padding: Vec<Instant> = l
         .events
@@ -171,5 +172,32 @@ fn audio_is_padded_only_in_probe_clusters() -> Result<(), RtcError> {
         .collect::<std::collections::BTreeSet<_>>()
         .len();
     assert!(busy_seconds <= 6, "padding in {busy_seconds} of 12 seconds");
+    Ok(())
+}
+
+/// A frame-mode receiver takes padding on the media SSRC as padding: every frame
+/// arrives, none of them empty, with no discontinuity.
+#[test]
+fn a_frame_mode_receiver_makes_no_frame_of_padding() -> Result<(), RtcError> {
+    let (mut l, mut r, ssrc) = audio_peers(false);
+    let written = send_audio(&mut l, &mut r, Duration::from_secs(12))?;
+    let padding = sent(&l)
+        .iter()
+        .filter(|h| h.ssrc == ssrc && h.has_padding)
+        .count();
+    assert!(padding >= 5, "probes pad on the audio SSRC: {padding}");
+
+    let frames: Vec<_> = r
+        .events
+        .iter()
+        .filter_map(|(_, event)| match event {
+            Event::MediaData(data) => Some(data),
+            _ => None,
+        })
+        .collect();
+    assert!(frames.iter().all(|data| data.data.len() == 80));
+    assert!(frames.iter().all(|data| data.contiguous));
+    // The last frame may still be on its way.
+    assert!(frames.len() + 1 >= written, "{} of {written}", frames.len());
     Ok(())
 }

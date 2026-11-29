@@ -465,10 +465,18 @@ impl Media {
             last_sender_info: packet.last_sender_info,
         };
 
+        // A padding-only packet (a probe on the media SSRC) is padding for its own PT
+        // too: it keeps the sequence continuous and makes no frame.
+        let padding_only = packet.payload.is_empty();
+
         for ((other_pt, other_rid), buffer) in &mut self.depayloaders {
-            if *other_pt != pt && *other_rid == rid {
+            if (*other_pt != pt || padding_only) && *other_rid == rid {
                 buffer.push_padding(meta.clone());
             }
+        }
+
+        if padding_only {
+            return;
         }
 
         // The entry will be there by now.
