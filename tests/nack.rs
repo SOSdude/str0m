@@ -375,10 +375,16 @@ pub fn nack_delay() -> Result<(), RtcError> {
 
     assert!(first_nack_tx < &Duration::from_millis(100));
     assert_eq!(nacks_tx.len(), 5);
-    assert!(nacks_tx.windows(2).all(|pair| {
-        let spacing = pair[1] - pair[0];
-        spacing >= Duration::from_millis(105) && spacing <= Duration::from_millis(138)
-    }));
+    // L's first sender report goes with its first packet and carries a DLRR for R's RRTR,
+    // so R knows the RTT, 0 on this network, before the drop. Each retry waits that plus
+    // 5 ms, rounded up to R's 33 ms NACK timer.
+    assert!(
+        nacks_tx.windows(2).all(|pair| {
+            let spacing = pair[1] - pair[0];
+            spacing >= Duration::from_millis(5) && spacing <= Duration::from_millis(38)
+        }),
+        "{nacks_tx:?}"
+    );
 
     let nacks_rx = l
         .events
