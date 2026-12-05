@@ -1075,6 +1075,10 @@ impl StreamTx {
             // First handle_timeout sets the kind. No sender report until then.
             return not_happening();
         }
+        if !self.has_media_time() {
+            // No media sent, so no RTP time to report: no sender report (RFC 3550 6.4).
+            return not_happening();
+        }
         self.last_sender_report + intervals.for_audio(self.is_audio())
     }
 
@@ -1166,6 +1170,11 @@ impl StreamTx {
     }
 
     pub(crate) fn create_sr_and_update(&mut self, now: Instant, feedback: &mut VecDeque<Rtcp>) {
+        if !self.has_media_time() {
+            // Reported with another stream of its mid.
+            self.last_sender_report = now;
+            return;
+        }
         let sr = self.create_sender_report(now);
 
         trace!("Created feedback SR: {:?}", sr);
@@ -1215,6 +1224,11 @@ impl StreamTx {
         }
     }
 
+    /// Media written, and its clock rate known (set in poll_output, after the write).
+    fn has_media_time(&self) -> bool {
+        self.rtp_and_wallclock.is_some() && self.clock_rate.is_some()
+    }
+
     fn current_rtp_time(&self, now: Instant) -> Option<MediaTime> {
         // This is the RTP time and the wallclock from the last written media.
         // We use that as an offset to current time (now), to calculate the
@@ -1224,11 +1238,12 @@ impl StreamTx {
         let clock_rate = self.clock_rate?;
         let t = MediaTime::new(t_u32 as u64, clock_rate);
 
-        // Wallclock needs to be in the past.
+        // Media written ahead of its wallclock: count back from it. The RTP time wraps at
+        // 32 bits.
         if w > now {
-            let delta = w - now;
-            debug!("write_rtp wallclock is in the future: {:?}", delta);
-            return None;
+            let ahead = MediaTime::from(w - now).rebase(clock_rate).numer();
+            let numer = (t_u32 as u64 + (1 << 32)).wrapping_sub(ahead) & 0xFFFF_FFFF;
+            return Some(MediaTime::new(numer, clock_rate));
         }
         let offset = now - w;
 
@@ -1482,6 +1497,63 @@ mod test {
     use crate::util::SystemTimeExt;
 
     use super::*;
+
+    #[test]
+    fn sender_report_rtp_time_counts_from_a_wallclock_either_side() {
+        let now = Instant::now();
+        let mut streams = crate::streams::Streams::new(false, 1200, Duration::from_millis(1500));
+        let stream = streams.declare_stream_tx(42.into(), None, MidRid("aud".into(), None));
+        stream.clock_rate = Some(Frequency::FORTY_EIGHT_KHZ);
+
+        stream.rtp_and_wallclock = Some((48_000, now - Duration::from_millis(100)));
+        assert_eq!(
+            stream.current_rtp_time(now).map(|t| t.numer()),
+            Some(52_800)
+        );
+
+        // Written 100 ms ahead of its wallclock.
+        stream.rtp_and_wallclock = Some((48_000, now + Duration::from_millis(100)));
+        assert_eq!(
+            stream.current_rtp_time(now).map(|t| t.numer()),
+            Some(43_200)
+        );
+
+        // Counting back past 0 wraps.
+        stream.rtp_and_wallclock = Some((1_000, now + Duration::from_millis(100)));
+        assert_eq!(
+            stream.current_rtp_time(now).map(|t| t.numer()),
+            Some((1u64 << 32) + 1_000 - 4_800)
+        );
+    }
+
+    #[test]
+    fn no_sender_report_before_media() {
+        let now = Instant::now();
+        let intervals = RtcpReportIntervals {
+            audio: Duration::from_secs(1),
+            video: Duration::from_secs(1),
+        };
+        let mut streams = crate::streams::Streams::new(false, 1200, Duration::from_millis(1500));
+        let stream = streams.declare_stream_tx(42.into(), None, MidRid("vid".into(), None));
+        stream.clock_rate = Some(Frequency::NINETY_KHZ);
+        stream.kind = Some(MediaKind::Video);
+        let later = now + Duration::from_secs(10);
+        assert!(!stream.need_sr(later, intervals));
+        let mut feedback = VecDeque::new();
+        stream.create_sr_and_update(later, &mut feedback);
+        assert!(feedback.is_empty());
+
+        // Written, its clock rate not yet set.
+        stream.clock_rate = None;
+        stream.rtp_and_wallclock = Some((90_000, later));
+        assert!(!stream.need_sr(later + Duration::from_secs(10), intervals));
+
+        stream.clock_rate = Some(Frequency::NINETY_KHZ);
+        let later = later + Duration::from_secs(10);
+        assert!(stream.need_sr(later, intervals));
+        stream.create_sr_and_update(later, &mut feedback);
+        assert!(matches!(feedback.front(), Some(Rtcp::SenderReport(_))));
+    }
 
     #[test]
     fn regular_padding_does_not_search_probe_negotiation() {
@@ -1768,6 +1840,8 @@ mod test {
         let now = Instant::now();
         stream.kind = Some(MediaKind::Audio);
         stream.last_sender_report = now;
+        stream.rtp_and_wallclock = Some((0, now));
+        stream.clock_rate = Some(Frequency::FORTY_EIGHT_KHZ);
 
         assert_eq!(
             stream.sender_report_at(RtcpReportIntervals {
